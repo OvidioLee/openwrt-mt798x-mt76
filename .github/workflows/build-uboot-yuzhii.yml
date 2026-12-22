@@ -1,0 +1,95 @@
+name: Build Yuzhii WebUI U-Boot (ubootmod / FIT)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fip_version:
+        description: 'Yuzhii FIP version'
+        required: false
+        default: '2025'
+      fstheme:
+        description: 'Failsafe WebUI theme (bootstrap/gl/mtk)'
+        required: false
+        default: 'bootstrap'
+      publish_release:
+        description: 'Publish U-Boot FIPs to GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      FIP_VER: ${{ inputs.fip_version || '2025' }}
+      FSTHEME: ${{ inputs.fstheme || 'bootstrap' }}
+    steps:
+      - name: Clone Yuzhii0718/bl-mt798x-dhcpd
+        run: |
+          git clone --depth=1 https://github.com/Yuzhii0718/bl-mt798x-dhcpd.git bl-mt798x-dhcpd
+          cd bl-mt798x-dhcpd
+          SHA=$(git rev-parse --short=7 HEAD)
+          echo "UBOOT_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "Cloned bl-mt798x-dhcpd @ ${SHA}"
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y $(cat bl-mt798x-dhcpd/depends/ubuntu-22.04)
+
+      - name: Build ubootmod (FIT / WebUI + DHCP) FIPs for RAX3000M and EA0326GMP
+        working-directory: bl-mt798x-dhcpd
+        run: |
+          mkdir -p output
+          for board in cmcc_rax3000m nokia_ea0326gmp; do
+            echo "=== Building ${board} (VERSION=${FIP_VER}, VARIANT=ubootmod) ==="
+            make BOARD="${board}" VERSION="${FIP_VER}" VARIANT=ubootmod \
+              MULTI_LAYOUT=0 FIXED_MTDPARTS=1 FSTHEME="${FSTHEME}" \
+              COPY_BL2=0 SIMG=0
+          done
+          ls -lh output/
+
+      - name: Collect outputs and checksums
+        run: |
+          mkdir -p release_out
+          cp -v bl-mt798x-dhcpd/output/* release_out/
+          cd release_out
+          sha256sum * > sha256sums-uboot-yuzhii-ubootmod.txt
+          ls -lh
+          cat sha256sums-uboot-yuzhii-ubootmod.txt
+
+      - name: Upload U-Boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-yuzhii-ubootmod-${{ env.UBOOT_SHA }}
+          path: release_out/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="uboot-yuzhii-ubootmod-${UBOOT_SHA}-$(date -u +%Y%m%d)"
+          NOTES=$(cat <<EOF
+          ## Yuzhii WebUI + DHCP U-Boot (\`VARIANT=ubootmod\` / FIT \`.itb\` Support)
+
+          Built from [Yuzhii0718/bl-mt798x-dhcpd](https://github.com/Yuzhii0718/bl-mt798x-dhcpd) @ \`${UBOOT_SHA}\` (\`VERSION=${FIP_VER}\`, \`VARIANT=ubootmod\`, \`FSTHEME=${FSTHEME}\`).
+
+          - Supports **CMCC RAX3000M (NAND)** and **Nokia EA0326GMP (NAND)**
+          - Features: **WebUI Failsafe + Automatic DHCP + Flash Editor + Backup + Web Console + Official OpenWrt 25.12 \`.itb\` (FIT) boot**
+          - **Important**: Pair with the official OpenWrt \`preloader.bin\` (non-NMBM BL2) from the corresponding firmware Release. Flash only when physically connected via Ethernet!
+
+          ### SHA256
+          \`\`\`
+          $(cat release_out/sha256sums-uboot-yuzhii-ubootmod.txt)
+          \`\`\`
+          EOF
+          )
+          gh release create "${TAG}" release_out/* \
+            --title "Yuzhii WebUI+DHCP U-Boot (ubootmod/FIT, ${UBOOT_SHA})" \
+            --notes "${NOTES}"
