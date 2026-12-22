@@ -281,9 +281,9 @@ jobs:
           [ "$IMG_BYTES" -le "$MAX_BYTES" ] || { echo "FAIL: Image exceeds 52 MiB ceiling!" >&2; exit 1; }
 
           CHK_DIR=$(mktemp -d)
-          dumpimage -T flat_dt -p 0 -i "$IMG_FILE" -o /dev/null >/dev/null
+          dumpimage -l "$IMG_FILE" >/dev/null
           ROOTFS_POS=$(dumpimage -l "$IMG_FILE" | awk '/Image [0-9]+ \(rootfs/{gsub(/[^0-9]/,"",$2); print $2; exit}')
-          dumpimage -T flat_dt -p "${ROOTFS_POS:-2}" -i "$IMG_FILE" -o "$CHK_DIR/root.sqfs"
+          dumpimage -T flat_dt -p "${ROOTFS_POS:-2}" -o "$CHK_DIR/root.sqfs" "$IMG_FILE"
           unsquashfs -ll "$CHK_DIR/root.sqfs" > "$CHK_DIR/sqfs_list.txt"
 
           FORBIDDEN_RC="adguardhome sing-box miniupnpd mwan3 travelmate relayd watchcat nlbwmon etherwake ttyd sqm ddns wifi_schedule banip irqbalance zerotier"
