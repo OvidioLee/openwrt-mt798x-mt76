@@ -91,5 +91,7 @@ jobs:
           EOF
           )
           gh release create "${TAG}" release_out/* \
+            --repo "${{ github.repository }}" \
+            --target main \
             --title "Yuzhii WebUI+DHCP U-Boot (ubootmod/FIT, ${UBOOT_SHA})" \
             --notes "${NOTES}"
