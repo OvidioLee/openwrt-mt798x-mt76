@@ -1,0 +1,252 @@
+name: Build RAX3000M OpenWrt 25.12 (mt76 + Aether + Argon)
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (03:00/04:00 Europe/Berlin)
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'OpenWrt 25.12 release version (leave empty for latest 25.12.x)'
+        required: false
+        default: ''
+      sing_box_version:
+        description: 'sing-box version (without v prefix)'
+        required: false
+        default: '1.13.14'
+      adguardhome_version:
+        description: 'AdGuardHome release tag'
+        required: false
+        default: 'v0.107.78'
+      publish_release:
+        description: 'Publish firmware to GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.cmp.outputs.should_build }}
+      openwrt_ver: ${{ steps.cmp.outputs.openwrt_ver }}
+      aether_tag: ${{ steps.cmp.outputs.aether_tag }}
+      argon_tag: ${{ steps.cmp.outputs.argon_tag }}
+    steps:
+      - name: Resolve latest OpenWrt 25.12.x, Aether, and Argon versions
+        id: cmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VER: ${{ inputs.openwrt_version }}
+        run: |
+          if [ -n "${INPUT_VER}" ]; then
+            OWRT_VER="${INPUT_VER}"
+          else
+            OWRT_VER=$(curl -fsSL https://downloads.openwrt.org/releases/ | grep -oE '25\.12\.[0-9]+' | sort -V | tail -n 1)
+          fi
+          AETHER_TAG=$(gh api repos/mindwolf80/luci-theme-aether/releases/latest --jq .tag_name)
+          ARGON_TAG=$(gh api repos/jerrykuku/luci-theme-argon/releases/latest --jq .tag_name)
+          echo "Resolved: OpenWrt=${OWRT_VER}, Aether=${AETHER_TAG}, Argon=${ARGON_TAG}"
+          echo "openwrt_ver=${OWRT_VER}" >> "$GITHUB_OUTPUT"
+          echo "aether_tag=${AETHER_TAG}" >> "$GITHUB_OUTPUT"
+          echo "argon_tag=${ARGON_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual trigger — proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG_SUFFIX="${OWRT_VER}-${AETHER_TAG}"
+          if gh release list --repo "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | grep -q "^rax3000m-.*-${TAG_SUFFIX}$"; then
+            echo "Release for ${TAG_SUFFIX} already exists; skipping scheduled build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version ${TAG_SUFFIX} detected; proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      OWRT_VER: ${{ needs.check.outputs.openwrt_ver }}
+      AETHER_TAG: ${{ needs.check.outputs.aether_tag }}
+      ARGON_TAG: ${{ needs.check.outputs.argon_tag }}
+      SB_VER: ${{ inputs.sing_box_version || '1.13.14' }}
+      AGH_VER: ${{ inputs.adguardhome_version || 'v0.107.78' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y zstd file python3-bcrypt rsync gawk unzip
+
+      - name: Download and extract OpenWrt ${{ env.OWRT_VER }} ImageBuilder (mediatek/filogic)
+        run: |
+          IB_URL="https://downloads.openwrt.org/releases/${OWRT_VER}/targets/mediatek/filogic/openwrt-imagebuilder-${OWRT_VER}-mediatek-filogic.Linux-x86_64.tar.zst"
+          echo "Downloading ${IB_URL}"
+          curl -fSL "${IB_URL}" -o imagebuilder.tar.zst
+          mkdir -p ib
+          tar --zstd -xf imagebuilder.tar.zst -C ib --strip-components=1
+          rm -f imagebuilder.tar.zst
+
+      - name: Download Aether and Argon theme .apk packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ib/packages ib/keys
+          echo "Downloading luci-theme-aether (${AETHER_TAG})..."
+          gh release download "${AETHER_TAG}" --repo mindwolf80/luci-theme-aether --pattern '*.apk' --dir ib/packages --clobber
+          curl -fsSL https://raw.githubusercontent.com/mindwolf80/luci-theme-aether/main/feed/aether-feed.pem -o ib/keys/aether-feed.pem
+
+          echo "Downloading luci-theme-argon (${ARGON_TAG})..."
+          gh release download "${ARGON_TAG}" --repo jerrykuku/luci-theme-argon --pattern '*.apk' --dir ib/packages --clobber
+          ls -lh ib/packages/*.apk
+
+      - name: Prepare overlay files (defaults, Aether feed key, sing-box, AdGuardHome)
+        run: |
+          mkdir -p overlay/usr/bin overlay/etc/apk/keys overlay/etc/apk/repositories.d
+          cp -a files-rax3000m/. overlay/
+          cp -f ib/keys/aether-feed.pem overlay/etc/apk/keys/aether-feed.pem
+          echo "https://mindwolf80.github.io/luci-theme-aether/packages.adb" > overlay/etc/apk/repositories.d/customfeeds.list
+
+          find overlay -type f -exec sed -i 's/\r$//' {} +
+          chmod 0755 overlay/etc/init.d/adguardhome \
+                     overlay/etc/uci-defaults/zz-custom-defaults \
+                     overlay/etc/hotplug.d/iface/99-adguardhome-filters
+          chmod 0644 overlay/etc/config/adguardhome \
+                     overlay/etc/modules.conf \
+                     overlay/etc/apk/keys/aether-feed.pem \
+                     overlay/etc/apk/repositories.d/customfeeds.list \
+                     overlay/usr/share/adguardhome/adguardhome.default.yaml
+
+          # Inject verified bcrypt hash for AdGuardHome default password (adguard / adguard.AA1)
+          python3 - <<'PY'
+          import bcrypt
+          from pathlib import Path
+          pw = b"adguard.AA1"
+          h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode()
+          assert bcrypt.checkpw(pw, h.encode())
+          p = Path("overlay/usr/share/adguardhome/adguardhome.default.yaml")
+          text = p.read_text(encoding="utf-8")
+          assert "__ADGUARD_BCRYPT_HASH__" in text
+          p.write_text(text.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
+          print("Injected verified bcrypt hash:", h[:10] + "...")
+          PY
+
+          TMPDIR=$(mktemp -d)
+          echo "Downloading sing-box v${SB_VER} (linux-arm64)..."
+          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-arm64.tar.gz" -o "${TMPDIR}/sing-box.tar.gz"
+          tar -xzf "${TMPDIR}/sing-box.tar.gz" -C "${TMPDIR}"
+          install -m 0755 "$(find "${TMPDIR}" -type f -name sing-box | head -n 1)" overlay/usr/bin/sing-box
+
+          echo "Downloading AdGuardHome ${AGH_VER} (linux_arm64)..."
+          curl -fSL "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VER}/AdGuardHome_linux_arm64.tar.gz" -o "${TMPDIR}/agh.tar.gz"
+          tar -xzf "${TMPDIR}/agh.tar.gz" -C "${TMPDIR}"
+          install -m 0755 "$(find "${TMPDIR}" -type f -name AdGuardHome | head -n 1)" overlay/usr/bin/AdGuardHome
+          rm -rf "${TMPDIR}"
+
+          ls -lh overlay/usr/bin/sing-box overlay/usr/bin/AdGuardHome
+          file overlay/usr/bin/sing-box overlay/usr/bin/AdGuardHome
+
+      - name: Build RAX3000M image with ImageBuilder
+        working-directory: ib
+        run: |
+          # Discover available European + Asian LuCI language packs dynamically so missing translations never break the build
+          LANGS="zh-cn zh-tw ja ko vi de fr it es pt nl pl ru uk tr"
+          LUCI_HTML=$(curl -fsSL "https://downloads.openwrt.org/releases/${OWRT_VER}/packages/aarch64_cortex-a53/luci/")
+          I18N_PKGS=""
+          for app in base firewall upnp samba4 mwan3 travelmate; do
+            for lang in $LANGS; do
+              pkg="luci-i18n-${app}-${lang}"
+              if echo "$LUCI_HTML" | grep -q "href=\"${pkg}-"; then
+                I18N_PKGS="${I18N_PKGS} ${pkg}"
+              fi
+            done
+          done
+          # Local theme i18n apks
+          for lang in $LANGS; do
+            ls packages/luci-i18n-aether-${lang}-*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-aether-${lang}"
+            ls packages/luci-i18n-argon-config-${lang}-*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-argon-config-${lang}"
+          done
+
+          PACKAGES="luci luci-ssl \
+            luci-theme-aether luci-theme-argon luci-app-argon-config \
+            kmod-wireguard wireguard-tools luci-proto-wireguard \
+            kmod-tun ip-full curl ca-bundle openssh-sftp-server nano tcpdump \
+            luci-app-upnp luci-app-samba4 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-fs-ntfs3 block-mount \
+            luci-app-mwan3 luci-app-travelmate \
+            ${I18N_PKGS}"
+
+          echo "=== Building with packages ==="
+          echo "$PACKAGES"
+
+          make image \
+            PROFILE="cmcc_rax3000m" \
+            PACKAGES="${PACKAGES}" \
+            FILES="${GITHUB_WORKSPACE}/overlay" \
+            CONFIG_SIGNATURE_CHECK= \
+            EXTRA_IMAGE_NAME="mt76-aether"
+
+      - name: Collect firmware and official U-Boot migration files
+        run: |
+          mkdir -p release_out
+          cp -v ib/bin/targets/mediatek/filogic/*cmcc_rax3000m* release_out/
+          BASE_URL="https://downloads.openwrt.org/releases/${OWRT_VER}/targets/mediatek/filogic"
+          for f in \
+            "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-nand-ddr3-preloader.bin" \
+            "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-nand-ddr3-bl31-uboot.fip" \
+            "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-nand-ddr4-preloader.bin" \
+            "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-nand-ddr4-bl31-uboot.fip" \
+            "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-initramfs-recovery.itb"; do
+            curl -fSL "${BASE_URL}/${f}" -o "release_out/${f}"
+          done
+          cd release_out
+          sha256sum *cmcc_rax3000m* > sha256sums-rax3000m-mt76.txt
+          ls -lh
+          cat sha256sums-rax3000m-mt76.txt
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rax3000m-openwrt-${{ env.OWRT_VER }}-mt76
+          path: release_out/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="rax3000m-$(date -u +%Y%m%d-%H%M)-${OWRT_VER}-${AETHER_TAG}"
+          NOTES=$(cat <<EOF
+          ## CMCC RAX3000M (Open-Source \`mt76\` + WED) — OpenWrt \`${OWRT_VER}\`
+
+          - **Base**: Official OpenWrt \`${OWRT_VER}\` (\`mediatek/filogic\`, Linux 6.12, pure open-source \`mt76\` + \`hostapd\`, immune to SAEnguine)
+          - **Hardware Offload**: Software + Hardware Flow Offloading (PPE) + Wireless Ethernet Dispatch (\`mt7915e wed_enable=Y\`) enabled by default
+          - **Themes**:
+            - Default: **\`luci-theme-aether\`** (\`${AETHER_TAG}\`) + signed apk feed pre-installed
+            - Also included: **\`luci-theme-argon\`** + \`luci-app-argon-config\` (\`${ARGON_TAG}\`)
+          - **Languages**: Auto (\`auto\`), English (built-in) + European & Asian language packs (\`zh-cn\`, \`zh-tw\`, \`ja\`, \`ko\`, \`vi\`, \`de\`, \`fr\`, \`it\`, \`es\`, \`pt\`, \`nl\`, \`pl\`, \`ru\`, \`uk\`, \`tr\`)
+          - **Defaults (fresh flash)**:
+            - LAN IP: \`192.168.7.1\` | Hostname: \`RAX3000M\` | Timezone: \`Europe/Berlin\`
+            - Wi-Fi: \`rax3000m_2.4GHz\` / \`rax3000m_5GHz\` (\`sae-mixed\`), password: \`rax3000M-R\`
+            - AdGuardHome: \`http://192.168.7.1:3000\`, login: \`adguard\` / \`adguard.AA1\` (DNS \`5353\`, \`dnsmasq\` forwarded)
+          - **Included**: WireGuard (kernel), AdGuardHome \`${AGH_VER}\`, sing-box \`v${SB_VER}\` + \`kmod-tun\`, \`travelmate\`, \`upnp\`, \`samba4\` + USB, \`mwan3\`, \`openssh-sftp-server\`, \`curl\`, \`nano\`, \`tcpdump\`
+          - **Migration Bundle**: Includes official \`nand-ddr3/ddr4-preloader.bin\`, \`bl31-uboot.fip\`, and \`initramfs-recovery.itb\` for first-time migration from \`hanwckf\` U-Boot.
+
+          ### SHA256
+          \`\`\`
+          $(cat release_out/sha256sums-rax3000m-mt76.txt)
+          \`\`\`
+          EOF
+          )
+          gh release create "${TAG}" release_out/* \
+            --title "RAX3000M OpenWrt ${OWRT_VER} (mt76 + WED + Aether + Argon)" \
+            --notes "${NOTES}"

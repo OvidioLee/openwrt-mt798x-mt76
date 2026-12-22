@@ -1,0 +1,6 @@
+releases/
+*.itb
+*.bin
+*.fip
+*.apk
+*.tar.zst
