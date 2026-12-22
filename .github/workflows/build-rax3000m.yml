@@ -160,12 +160,12 @@ jobs:
         run: |
           # Discover available European + Asian LuCI language packs dynamically so missing translations never break the build
           LANGS="zh-cn zh-tw ja ko vi de fr it es pt nl pl ru uk tr"
-          LUCI_HTML=$(curl -fsSL "https://downloads.openwrt.org/releases/${OWRT_VER}/packages/aarch64_cortex-a53/luci/")
+          curl -fsSL "https://downloads.openwrt.org/releases/${OWRT_VER}/packages/aarch64_cortex-a53/luci/" -o /tmp/luci_feed.html
           I18N_PKGS=""
           for app in base firewall upnp samba4 mwan3 travelmate; do
             for lang in $LANGS; do
               pkg="luci-i18n-${app}-${lang}"
-              if echo "$LUCI_HTML" | grep -q "href=\"${pkg}-"; then
+              if grep -q "href=\"${pkg}-" /tmp/luci_feed.html; then
                 I18N_PKGS="${I18N_PKGS} ${pkg}"
               fi
             done
@@ -176,8 +176,10 @@ jobs:
             ls packages/luci-i18n-argon-config-${lang}-[0-9]*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-argon-config-${lang}"
           done
 
-          # Explicitly build local packages.adb index so ImageBuilder resolves local theme .apk files
-          (cd packages && ../staging_dir/host/bin/apk mkndx --allow-untrusted --output packages.adb *.apk)
+          # Generate local signing key in keys/ and sign local packages.adb so apk trusts local theme .apks
+          openssl ecparam -name prime256v1 -genkey -noout -out keys/local-private-key.pem
+          openssl ec -in keys/local-private-key.pem -pubout -out keys/local-public-key.pem
+          (cd packages && ../staging_dir/host/bin/apk mkndx --allow-untrusted --keys-dir ../keys --sign ../keys/local-private-key.pem --output packages.adb *.apk)
           ls -lh packages/packages.adb
 
           PACKAGES="luci luci-ssl \
@@ -195,7 +197,6 @@ jobs:
             PROFILE="cmcc_rax3000m" \
             PACKAGES="${PACKAGES}" \
             FILES="${GITHUB_WORKSPACE}/overlay" \
-            CONFIG_SIGNATURE_CHECK= \
             EXTRA_IMAGE_NAME="mt76-aether"
 
       - name: Collect firmware and official U-Boot migration files
