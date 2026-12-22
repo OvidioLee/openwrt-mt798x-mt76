@@ -1,4 +1,4 @@
-name: Build RAX3000M OpenWrt 25.12 (mt76 + Aether + Argon)
+name: Build RAX3000M OpenWrt 25.12 (mt76 + WED + Aether + Argon)
 
 on:
   schedule:
@@ -11,13 +11,13 @@ on:
         required: false
         default: ''
       sing_box_version:
-        description: 'sing-box version (without v prefix)'
+        description: 'sing-box version without v prefix (leave empty for latest stable)'
         required: false
-        default: '1.13.14'
+        default: ''
       adguardhome_version:
-        description: 'AdGuardHome release tag'
+        description: 'AdGuardHome release tag (leave empty for latest v1.x stable)'
         required: false
-        default: 'v0.107.78'
+        default: ''
       publish_release:
         description: 'Publish firmware to GitHub Releases'
         type: boolean
@@ -34,12 +34,16 @@ jobs:
       openwrt_ver: ${{ steps.cmp.outputs.openwrt_ver }}
       aether_tag: ${{ steps.cmp.outputs.aether_tag }}
       argon_tag: ${{ steps.cmp.outputs.argon_tag }}
+      sb_ver: ${{ steps.cmp.outputs.sb_ver }}
+      agh_ver: ${{ steps.cmp.outputs.agh_ver }}
     steps:
-      - name: Resolve latest OpenWrt 25.12.x, Aether, and Argon versions
+      - name: Resolve latest OpenWrt 25.12.x, themes, AdGuardHome, and sing-box versions
         id: cmp
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VER: ${{ inputs.openwrt_version }}
+          INPUT_SB: ${{ inputs.sing_box_version }}
+          INPUT_AGH: ${{ inputs.adguardhome_version }}
         run: |
           if [ -n "${INPUT_VER}" ]; then
             OWRT_VER="${INPUT_VER}"
@@ -48,10 +52,28 @@ jobs:
           fi
           AETHER_TAG=$(gh api repos/mindwolf80/luci-theme-aether/releases/latest --jq .tag_name)
           ARGON_TAG=$(gh api repos/jerrykuku/luci-theme-argon/releases/latest --jq .tag_name)
-          echo "Resolved: OpenWrt=${OWRT_VER}, Aether=${AETHER_TAG}, Argon=${ARGON_TAG}"
+
+          if [ -n "${INPUT_SB}" ]; then
+            SB_VER="${INPUT_SB#v}"
+          else
+            SB_VER=$(gh api "repos/SagerNet/sing-box/releases?per_page=20" \
+              --jq '[.[] | select(.prerelease == false and .draft == false)][0].tag_name' | sed 's/^v//')
+          fi
+
+          if [ -n "${INPUT_AGH}" ]; then
+            AGH_VER="${INPUT_AGH}"
+          else
+            AGH_VER=$(gh api "repos/AdguardTeam/AdGuardHome/releases?per_page=20" \
+              --jq '[.[] | select(.prerelease == false and .draft == false and (.tag_name | test("^v1\\.")))][0].tag_name')
+          fi
+
+          [ -n "${OWRT_VER}" ] && [ -n "${SB_VER}" ] && [ -n "${AGH_VER}" ]
+          echo "Resolved: OpenWrt=${OWRT_VER}, Aether=${AETHER_TAG}, Argon=${ARGON_TAG}, AGH=${AGH_VER}, sing-box=v${SB_VER}"
           echo "openwrt_ver=${OWRT_VER}" >> "$GITHUB_OUTPUT"
           echo "aether_tag=${AETHER_TAG}" >> "$GITHUB_OUTPUT"
           echo "argon_tag=${ARGON_TAG}" >> "$GITHUB_OUTPUT"
+          echo "sb_ver=${SB_VER}" >> "$GITHUB_OUTPUT"
+          echo "agh_ver=${AGH_VER}" >> "$GITHUB_OUTPUT"
 
           if [ "${{ github.event_name }}" != "schedule" ]; then
             echo "Manual trigger — proceeding with build."
@@ -59,7 +81,7 @@ jobs:
             exit 0
           fi
 
-          TAG_SUFFIX="${OWRT_VER}-${AETHER_TAG}"
+          TAG_SUFFIX="${OWRT_VER}-${AETHER_TAG}-${AGH_VER}-sb${SB_VER}"
           if gh release list --repo "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | grep -q "^rax3000m-.*-${TAG_SUFFIX}$"; then
             echo "Release for ${TAG_SUFFIX} already exists; skipping scheduled build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
@@ -76,16 +98,17 @@ jobs:
       OWRT_VER: ${{ needs.check.outputs.openwrt_ver }}
       AETHER_TAG: ${{ needs.check.outputs.aether_tag }}
       ARGON_TAG: ${{ needs.check.outputs.argon_tag }}
-      SB_VER: ${{ inputs.sing_box_version || '1.13.14' }}
-      AGH_VER: ${{ inputs.adguardhome_version || 'v0.107.78' }}
+      SB_VER: ${{ needs.check.outputs.sb_ver }}
+      AGH_VER: ${{ needs.check.outputs.agh_ver }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ImageBuilder host dependencies
+      - name: Install ImageBuilder & CI gate host dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y zstd file python3-bcrypt rsync gawk unzip
+          sudo apt-get install -y zstd file python3-bcrypt rsync gawk unzip \
+            shellcheck qemu-user-static squashfs-tools u-boot-tools
 
       - name: Download and extract OpenWrt ${{ env.OWRT_VER }} ImageBuilder (mediatek/filogic)
         run: |
@@ -109,7 +132,11 @@ jobs:
           gh release download "${ARGON_TAG}" --repo jerrykuku/luci-theme-argon --pattern '*.apk' --dir ib/packages --clobber
           ls -lh ib/packages/*.apk
 
-      - name: Prepare overlay files (defaults, Aether feed key, sing-box, AdGuardHome)
+      - name: Prepare overlay files (defaults, Aether feed key, verified musl sing-box & AdGuardHome)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIFI_DEFAULT_KEY: ${{ secrets.WIFI_PASSWORD_RAX3000M || 'rax3000M-R' }}
+          ADGUARD_DEFAULT_PW: ${{ secrets.ADGUARD_PASSWORD || 'adguard.AA1' }}
         run: |
           mkdir -p overlay/usr/bin overlay/etc/apk/keys overlay/etc/apk/repositories.d
           cp -a files-rax3000m/. overlay/
@@ -119,50 +146,100 @@ jobs:
           find overlay -type f -exec sed -i 's/\r$//' {} +
           chmod 0755 overlay/etc/init.d/adguardhome \
                      overlay/etc/uci-defaults/zz-custom-defaults \
-                     overlay/etc/hotplug.d/iface/99-adguardhome-filters
+                     overlay/etc/hotplug.d/iface/99-adguardhome-filters \
+                     overlay/etc/hotplug.d/ntp/99-adguardhome-filters
           chmod 0644 overlay/etc/config/adguardhome \
                      overlay/etc/modules.conf \
+                     overlay/lib/upgrade/keep.d/custom-defaults \
                      overlay/etc/apk/keys/aether-feed.pem \
                      overlay/etc/apk/repositories.d/customfeeds.list \
                      overlay/usr/share/adguardhome/adguardhome.default.yaml
 
-          # Inject verified bcrypt hash for AdGuardHome default password (adguard / adguard.AA1)
+          # Inject Wi-Fi default key & verified bcrypt hash for AdGuardHome (supports optional GitHub Secrets)
           python3 - <<'PY'
-          import bcrypt
+          import os, bcrypt
           from pathlib import Path
-          pw = b"adguard.AA1"
+
+          wifi_key = os.environ["WIFI_DEFAULT_KEY"]
+          uci_p = Path("overlay/etc/uci-defaults/zz-custom-defaults")
+          uci_txt = uci_p.read_text(encoding="utf-8")
+          assert "__WIFI_DEFAULT_KEY__" in uci_txt
+          uci_p.write_text(uci_txt.replace("__WIFI_DEFAULT_KEY__", wifi_key), encoding="utf-8")
+
+          pw = os.environ["ADGUARD_DEFAULT_PW"].encode("utf-8")
           h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode()
           assert bcrypt.checkpw(pw, h.encode())
-          p = Path("overlay/usr/share/adguardhome/adguardhome.default.yaml")
-          text = p.read_text(encoding="utf-8")
-          assert "__ADGUARD_BCRYPT_HASH__" in text
-          p.write_text(text.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
-          print("Injected verified bcrypt hash:", h[:10] + "...")
+          agh_p = Path("overlay/usr/share/adguardhome/adguardhome.default.yaml")
+          agh_txt = agh_p.read_text(encoding="utf-8")
+          assert "__ADGUARD_BCRYPT_HASH__" in agh_txt
+          agh_p.write_text(agh_txt.replace("__ADGUARD_BCRYPT_HASH__", h), encoding="utf-8")
+          print("Injected Wi-Fi default key & verified AdGuardHome bcrypt hash:", h[:10] + "...")
           PY
 
           TMPDIR=$(mktemp -d)
-          echo "Downloading sing-box v${SB_VER} (linux-arm64)..."
-          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-arm64.tar.gz" -o "${TMPDIR}/sing-box.tar.gz"
-          tar -xzf "${TMPDIR}/sing-box.tar.gz" -C "${TMPDIR}"
+          SB_ASSET="sing-box-${SB_VER}-linux-arm64-musl.tar.gz"
+          echo "Downloading ${SB_ASSET} (static musl ELF) & verifying SHA256..."
+          SB_SHA=$(gh api "repos/SagerNet/sing-box/releases/tags/v${SB_VER}" \
+            --jq ".assets[] | select(.name == \"${SB_ASSET}\") | .digest | sub(\"^sha256:\"; \"\")")
+          [ -n "${SB_SHA}" ] || { echo "FAIL: Missing GitHub digest for ${SB_ASSET}" >&2; exit 1; }
+          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}" -o "${TMPDIR}/${SB_ASSET}"
+          echo "${SB_SHA}  ${TMPDIR}/${SB_ASSET}" | sha256sum -c -
+          tar -xzf "${TMPDIR}/${SB_ASSET}" -C "${TMPDIR}"
           install -m 0755 "$(find "${TMPDIR}" -type f -name sing-box | head -n 1)" overlay/usr/bin/sing-box
 
-          echo "Downloading AdGuardHome ${AGH_VER} (linux_arm64)..."
-          curl -fSL "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VER}/AdGuardHome_linux_arm64.tar.gz" -o "${TMPDIR}/agh.tar.gz"
-          tar -xzf "${TMPDIR}/agh.tar.gz" -C "${TMPDIR}"
+          AGH_ASSET="AdGuardHome_linux_arm64.tar.gz"
+          echo "Downloading ${AGH_ASSET} (${AGH_VER}) & verifying SHA256..."
+          AGH_SHA=$(gh api "repos/AdguardTeam/AdGuardHome/releases/tags/${AGH_VER}" \
+            --jq ".assets[] | select(.name == \"${AGH_ASSET}\") | .digest | sub(\"^sha256:\"; \"\")")
+          [ -n "${AGH_SHA}" ] || { echo "FAIL: Missing GitHub digest for ${AGH_ASSET}" >&2; exit 1; }
+          curl -fSL "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VER}/${AGH_ASSET}" -o "${TMPDIR}/${AGH_ASSET}"
+          echo "${AGH_SHA}  ${TMPDIR}/${AGH_ASSET}" | sha256sum -c -
+          tar -xzf "${TMPDIR}/${AGH_ASSET}" -C "${TMPDIR}"
           install -m 0755 "$(find "${TMPDIR}" -type f -name AdGuardHome | head -n 1)" overlay/usr/bin/AdGuardHome
           rm -rf "${TMPDIR}"
 
           ls -lh overlay/usr/bin/sing-box overlay/usr/bin/AdGuardHome
           file overlay/usr/bin/sing-box overlay/usr/bin/AdGuardHome
 
+      - name: "[Gate A] Pre-build overlay lint, permissions, and QEMU arm64 binary smoke test"
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -qE 'text|script|JSON|YAML'; then
+              if grep -q $'\r' "$f"; then
+                echo "FAIL: CRLF detected in $f" >&2; exit 1
+              fi
+            fi
+          done < <(find overlay -type f -print0)
+
+          SHELL_FILES=$(find overlay -type f \( -path '*/etc/uci-defaults/*' -o -path '*/etc/init.d/*' -o -path '*/etc/hotplug.d/*' \))
+          for f in $SHELL_FILES; do
+            sh -n "$f"
+            shellcheck -s sh -S warning -e SC1091,SC2034,SC2154,SC3043 "$f"
+            perm=$(stat -c '%a' "$f")
+            [ "$perm" = "755" ] || { echo "FAIL: $f mode is $perm (expected 755)" >&2; exit 1; }
+          done
+
+          file overlay/usr/bin/sing-box | grep -q 'ARM aarch64'
+          file overlay/usr/bin/sing-box | grep -q 'statically linked'
+          qemu-aarch64-static overlay/usr/bin/sing-box version
+
+          file overlay/usr/bin/AdGuardHome | grep -q 'ARM aarch64'
+          AGH_TMP=$(mktemp -d)
+          cp overlay/usr/share/adguardhome/adguardhome.default.yaml "$AGH_TMP/agh.yaml"
+          ! grep -q '__ADGUARD_BCRYPT_HASH__' "$AGH_TMP/agh.yaml"
+          ! grep -q '__WIFI_DEFAULT_KEY__' overlay/etc/uci-defaults/zz-custom-defaults
+          qemu-aarch64-static overlay/usr/bin/AdGuardHome --check-config -c "$AGH_TMP/agh.yaml" -w "$AGH_TMP"
+          rm -rf "$AGH_TMP"
+          echo "Gate A PASSED."
+
       - name: Build RAX3000M image with ImageBuilder
         working-directory: ib
         run: |
-          # Discover available European + Asian LuCI language packs dynamically so missing translations never break the build
           LANGS="zh-cn zh-tw ja ko vi de fr it es pt nl pl ru uk tr"
           curl -fsSL "https://downloads.openwrt.org/releases/${OWRT_VER}/packages/aarch64_cortex-a53/luci/" -o /tmp/luci_feed.html
           I18N_PKGS=""
-          for app in base firewall upnp samba4 mwan3 travelmate; do
+          for app in base firewall package-manager upnp ksmbd mwan3 travelmate wifischedule watchcat nlbwmon wol ttyd sqm ddns banip irqbalance tailscale-community; do
             for lang in $LANGS; do
               pkg="luci-i18n-${app}-${lang}"
               if grep -q "href=\"${pkg}-" /tmp/luci_feed.html; then
@@ -170,25 +247,29 @@ jobs:
               fi
             done
           done
-          # Local theme i18n apks (match exact package name before version digit to avoid pt matching pt-br)
           for lang in $LANGS; do
             ls packages/luci-i18n-aether-${lang}-[0-9]*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-aether-${lang}"
             ls packages/luci-i18n-argon-config-${lang}-[0-9]*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-argon-config-${lang}"
           done
 
-          # Generate local signing key in keys/ and sign local packages.adb so apk trusts local theme .apks
           openssl ecparam -name prime256v1 -genkey -noout -out keys/local-private-key.pem
           openssl ec -in keys/local-private-key.pem -pubout -out keys/local-public-key.pem
           (cd packages && ../staging_dir/host/bin/apk mkndx --allow-untrusted --keys-dir ../keys --sign ../keys/local-private-key.pem --output packages.adb *.apk)
           ls -lh packages/packages.adb
 
           PACKAGES="luci luci-ssl \
-            luci-theme-aether luci-theme-argon luci-app-argon-config \
+            luci-theme-aether luci-theme-argon luci-app-argon-config zram-swap \
             kmod-wireguard wireguard-tools luci-proto-wireguard \
+            tailscale luci-app-tailscale-community \
             kmod-tun ip-full curl ca-bundle openssh-sftp-server nano tcpdump \
-            luci-app-upnp luci-app-samba4 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-fs-ntfs3 block-mount \
-            luci-app-mwan3 luci-app-travelmate \
+            luci-app-ksmbd ksmbd-server kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-fs-ntfs3 block-mount \
+            luci-app-upnp luci-app-mwan3 luci-app-travelmate \
+            luci-app-wifischedule luci-app-watchcat luci-app-nlbwmon luci-app-wol \
+            luci-app-ttyd luci-app-sqm luci-app-ddns ddns-scripts-cloudflare \
+            luci-app-banip luci-app-irqbalance \
             ${I18N_PKGS}"
+
+          DISABLED_SVCS="ksmbd miniupnpd mwan3 travelmate watchcat nlbwmon etherwake ttyd sqm ddns wifi_schedule banip irqbalance tailscale"
 
           echo "=== Building with packages ==="
           echo "$PACKAGES"
@@ -197,12 +278,19 @@ jobs:
             PROFILE="cmcc_rax3000m" \
             PACKAGES="${PACKAGES}" \
             FILES="${GITHUB_WORKSPACE}/overlay" \
+            DISABLED_SERVICES="${DISABLED_SVCS}" \
             EXTRA_IMAGE_NAME="mt76-aether"
 
-      - name: Collect firmware and official U-Boot migration files
+      - name: Collect firmware and canonical NAND-only U-Boot migration files
         run: |
           mkdir -p release_out
-          cp -v ib/bin/targets/mediatek/filogic/*cmcc_rax3000m* release_out/
+          OUT_PREFIX="ib/bin/targets/mediatek/filogic/openwrt-${OWRT_VER}-mt76-aether-mediatek-filogic-cmcc_rax3000m"
+          cp -v \
+            "${OUT_PREFIX}-squashfs-sysupgrade.itb" \
+            "${OUT_PREFIX}.manifest" \
+            "${OUT_PREFIX}.bom.cdx.json" \
+            release_out/
+
           BASE_URL="https://downloads.openwrt.org/releases/${OWRT_VER}/targets/mediatek/filogic"
           for f in \
             "openwrt-${OWRT_VER}-mediatek-filogic-cmcc_rax3000m-nand-ddr3-preloader.bin" \
@@ -217,6 +305,43 @@ jobs:
           ls -lh
           cat sha256sums-rax3000m-mt76.txt
 
+      - name: "[Gate B] Post-build SquashFS audit, UBI ceiling, and artifact hygiene"
+        run: |
+          set -euo pipefail
+          IMG_FILE=$(ls -1 release_out/*-squashfs-sysupgrade.itb | head -n1)
+          IMG_BYTES=$(stat -c '%s' "$IMG_FILE")
+          MAX_BYTES=67108864 # 64 MiB hard ceiling for 114 MiB UBI
+          echo "Sysupgrade image: $IMG_FILE ($IMG_BYTES bytes / $((IMG_BYTES/1048576)) MiB, ceiling 64 MiB)"
+          [ "$IMG_BYTES" -le "$MAX_BYTES" ] || { echo "FAIL: Image exceeds 64 MiB ceiling!" >&2; exit 1; }
+
+          CHK_DIR=$(mktemp -d)
+          dumpimage -T flat_dt -p 0 -i "$IMG_FILE" -o /dev/null >/dev/null
+          ROOTFS_POS=$(dumpimage -l "$IMG_FILE" | awk '/Image [0-9]+ \(rootfs/{gsub(/[^0-9]/,"",$2); print $2; exit}')
+          dumpimage -T flat_dt -p "${ROOTFS_POS:-2}" -i "$IMG_FILE" -o "$CHK_DIR/root.sqfs"
+          unsquashfs -ll "$CHK_DIR/root.sqfs" > "$CHK_DIR/sqfs_list.txt"
+
+          FORBIDDEN_RC="ksmbd miniupnpd mwan3 travelmate watchcat nlbwmon etherwake ttyd sqm ddns wifi_schedule banip irqbalance tailscale"
+          for svc in $FORBIDDEN_RC; do
+            if grep -qE "squashfs-root/etc/rc\.d/S[0-9]+${svc}$" "$CHK_DIR/sqfs_list.txt"; then
+              echo "FAIL: Optional service '${svc}' is unexpectedly enabled in /etc/rc.d/S*!" >&2
+              exit 1
+            fi
+          done
+          grep -qE '^-rwxr-xr-x .* squashfs-root/etc/uci-defaults/zz-custom-defaults$' "$CHK_DIR/sqfs_list.txt"
+          grep -qE '^-rw-r--r-- .* squashfs-root/lib/upgrade/keep\.d/custom-defaults$' "$CHK_DIR/sqfs_list.txt"
+          rm -rf "$CHK_DIR"
+
+          if ls release_out/*emmc* >/dev/null 2>&1; then
+            echo "FAIL: Unexpected emmc artifact in release_out/!" >&2; exit 1
+          fi
+          DUP_HASHES=$(sha256sum release_out/* | grep -v 'sha256sums' | awk '{print $1}' | sort | uniq -d)
+          if [ -n "$DUP_HASHES" ]; then
+            echo "FAIL: Duplicate artifacts detected in release_out/:" >&2
+            sha256sum release_out/* | grep -F "$DUP_HASHES" >&2
+            exit 1
+          fi
+          echo "Gate B PASSED."
+
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
@@ -229,22 +354,23 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="rax3000m-$(date -u +%Y%m%d-%H%M)-${OWRT_VER}-${AETHER_TAG}"
+          TAG="rax3000m-$(date -u +%Y%m%d-%H%M)-${OWRT_VER}-${AETHER_TAG}-${AGH_VER}-sb${SB_VER}"
           NOTES=$(cat <<EOF
           ## CMCC RAX3000M (Open-Source \`mt76\` + WED) — OpenWrt \`${OWRT_VER}\`
 
-          - **Base**: Official OpenWrt \`${OWRT_VER}\` (\`mediatek/filogic\`, Linux 6.12, pure open-source \`mt76\` + \`hostapd\`, immune to SAEnguine)
-          - **Hardware Offload**: Software + Hardware Flow Offloading (PPE) + Wireless Ethernet Dispatch (\`mt7915e wed_enable=Y\`) enabled by default
+          - **Base**: Official OpenWrt \`${OWRT_VER}\` (\`mediatek/filogic\`, Linux 6.12, pure open-source \`mt76\` + \`hostapd\`, immune to SAEnguine & uHTTPd RCE)
+          - **Hardware Offload**: Software + Hardware Flow Offloading (PPE) + WED (\`mt7915e wed_enable=Y\`) + \`zram-swap\` enabled by default
           - **Themes**:
             - Default: **\`luci-theme-aether\`** (\`${AETHER_TAG}\`) + signed apk feed pre-installed
             - Also included: **\`luci-theme-argon\`** + \`luci-app-argon-config\` (\`${ARGON_TAG}\`)
-          - **Languages**: Auto (\`auto\`), English (built-in) + European & Asian language packs (\`zh-cn\`, \`zh-tw\`, \`ja\`, \`ko\`, \`vi\`, \`de\`, \`fr\`, \`it\`, \`es\`, \`pt\`, \`nl\`, \`pl\`, \`ru\`, \`uk\`, \`tr\`)
-          - **Defaults (fresh flash)**:
-            - LAN IP: \`192.168.7.1\` | Hostname: \`RAX3000M\` | Timezone: \`Europe/Berlin\`
-            - Wi-Fi: \`rax3000m_2.4GHz\` / \`rax3000m_5GHz\` (\`sae-mixed\`), password: \`rax3000M-R\`
-            - AdGuardHome: \`http://192.168.7.1:3000\`, login: \`adguard\` / \`adguard.AA1\` (DNS \`5353\`, \`dnsmasq\` forwarded)
-          - **Included**: WireGuard (kernel), AdGuardHome \`${AGH_VER}\`, sing-box \`v${SB_VER}\` + \`kmod-tun\`, \`travelmate\`, \`upnp\`, \`samba4\` + USB, \`mwan3\`, \`openssh-sftp-server\`, \`curl\`, \`nano\`, \`tcpdump\`
-          - **Migration Bundle**: Includes official \`nand-ddr3/ddr4-preloader.bin\`, \`bl31-uboot.fip\`, and \`initramfs-recovery.itb\` for first-time migration from \`hanwckf\` U-Boot.
+          - **Languages**: Auto (\`auto\`), English (built-in) + 15 European & Asian language packs
+          - **Defaults (fresh flash, preserved across \`sysupgrade\`)**:
+            - LAN IP: \`192.168.7.1\` | Hostname: \`RAX3000M\` | Timezone: \`Europe/Berlin\` | Wi-Fi Country: \`DE\`
+            - Wi-Fi: \`rax3000m_2.4GHz\` (\`HE20\`) / \`rax3000m_5GHz\` (\`HE160\`), \`sae-mixed\`
+            - AdGuardHome \`${AGH_VER}\`: \`http://192.168.7.1:3000\` (LAN-only, DNS \`127.0.0.1:5353\`, EU DoH/DoT + NTP cold-boot bypass, \`GOMEMLIMIT=128MiB\`, \`respawn\`, \`AdGuard DNS\` + \`HaGeZi Normal\` enabled + optional \`CHN: AdRules\` toggle)
+          - **Built-in (Disabled by Default — Enable On Demand)**:
+            - \`sing-box\` \`v${SB_VER}\` (static musl ELF) + \`kmod-tun\`, \`WireGuard\` (kernel), \`Tailscale\` (\`luci-app-tailscale-community\`), \`ksmbd\` (SMB3 + USB), \`UPnP\`, \`MWAN3\`, \`Travelmate\`, \`Wi-Fi Schedule\`, \`Watchcat\`, \`nlbwmon\`, \`WoL\`, \`ttyd\`, \`SQM\`, \`DDNS\` (+Cloudflare), \`banIP\`, \`irqbalance\`
+          - **NAND-Only Migration Bundle**: Canonical \`nand-ddr3/ddr4-preloader.bin\`, \`bl31-uboot.fip\`, and \`initramfs-recovery.itb\` (no \`emmc\` or duplicate files).
 
           ### SHA256
           \`\`\`
