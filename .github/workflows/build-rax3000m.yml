@@ -108,7 +108,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y zstd file python3-bcrypt rsync gawk unzip \
-            shellcheck qemu-user-static squashfs-tools u-boot-tools
+            shellcheck qemu-user squashfs-tools u-boot-tools
 
       - name: Download and extract OpenWrt ${{ env.OWRT_VER }} ImageBuilder (mediatek/filogic)
         run: |
@@ -220,16 +220,17 @@ jobs:
             [ "$perm" = "755" ] || { echo "FAIL: $f mode is $perm (expected 755)" >&2; exit 1; }
           done
 
+          QEMU_ARM64=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           file overlay/usr/bin/sing-box | grep -q 'ARM aarch64'
           file overlay/usr/bin/sing-box | grep -q 'statically linked'
-          qemu-aarch64-static overlay/usr/bin/sing-box version
+          "$QEMU_ARM64" overlay/usr/bin/sing-box version
 
           file overlay/usr/bin/AdGuardHome | grep -q 'ARM aarch64'
           AGH_TMP=$(mktemp -d)
           cp overlay/usr/share/adguardhome/adguardhome.default.yaml "$AGH_TMP/agh.yaml"
           ! grep -q '__ADGUARD_BCRYPT_HASH__' "$AGH_TMP/agh.yaml"
           ! grep -q '__WIFI_DEFAULT_KEY__' overlay/etc/uci-defaults/zz-custom-defaults
-          qemu-aarch64-static overlay/usr/bin/AdGuardHome --check-config -c "$AGH_TMP/agh.yaml" -w "$AGH_TMP"
+          "$QEMU_ARM64" overlay/usr/bin/AdGuardHome --check-config -c "$AGH_TMP/agh.yaml" -w "$AGH_TMP"
           rm -rf "$AGH_TMP"
           echo "Gate A PASSED."
 
