@@ -124,9 +124,13 @@ jobs:
             done
           done
           for lang in $LANGS; do
-            ls packages/luci-i18n-aether-${lang}-*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-aether-${lang}"
-            ls packages/luci-i18n-argon-config-${lang}-*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-argon-config-${lang}"
+            ls packages/luci-i18n-aether-${lang}-[0-9]*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-aether-${lang}"
+            ls packages/luci-i18n-argon-config-${lang}-[0-9]*.apk >/dev/null 2>&1 && I18N_PKGS="${I18N_PKGS} luci-i18n-argon-config-${lang}"
           done
+
+          # Explicitly build local packages.adb index so ImageBuilder resolves local theme .apk files
+          (cd packages && ../staging_dir/host/bin/apk mkndx --allow-untrusted --output packages.adb *.apk)
+          ls -lh packages/packages.adb
 
           PACKAGES="luci luci-ssl \
             luci-theme-aether luci-theme-argon luci-app-argon-config \
